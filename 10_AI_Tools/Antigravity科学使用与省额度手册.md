@@ -74,6 +74,6 @@ tags:
 - **GitHub 私有库**：`git@github.com:jiaruiyu405-debug/robotics-agent.git`
 - **换新电脑 3 步复原**：
   1. 配好 SSH（若 22 端口被封，在 `~/.ssh/config` 配 `ssh.github.com` 443 端口）；
-  2. 执行 `git clone git@github.com:jiaruiyu405-debug/robotics-agent.git`；
+  2. 执行 `git clone git@github.com:jiaruiyu405-debug/knowledgebase.git；
   3. 用 Obsidian「打开本地仓库」选中该文件夹即可。
-- **手机端查阅**：安装官方 **GitHub App**，直接打开私有库 `robotics-agent` 阅读 Markdown。
+- **手机端查阅**：安装官方 **GitHub App**，直接打开私有库 knowledgebase 阅读 Markdown。
