@@ -37,7 +37,7 @@ flowchart LR
 ## 精简逻辑骨架
 
 ```python
-def run_one(mode, suite, task, seed, init, spec, out, model_kind, policy_host, policy_port, gif, quiet, plan, route):
+def run_one(mode, suite, task, seed, init,pe sc, out, model_kind, policy_host, policy_port, gif, quiet, plan, route):
     # 1. 初始化环境与单写执行器（执行器构造时即创建 ledger.sqlite 并拍第一帧快照）
     env = LiberoEnv(suite, task, seed, init, size=spec.image_size)
     executor = Executor(env, out / "ledger.sqlite", spec)
