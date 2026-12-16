@@ -18,16 +18,16 @@ tags: [embodied-ai, harness, code-walkthrough, layer-client]
 
 ## 提示词路由表（`system_prompt(context)`）
 
-| `context["mode"]` | 拼接的提示词 | 适用模式与输出格式 |
-| :--- | :--- | :--- |
-| 默认（无 `mode`） | `SYSTEM_PROMPT`（+ `HYBRID_ADDENDUM` 若含候选） | `direct` / `hybrid`：输出 `move_eef` / `accept_vla` / `give_up` |
-| `orchestrate` | `ORCHESTRATOR_PROMPT` + 按开关叠加 3 段附加规则：<br>① `ORCHESTRATOR_FORCE_DECLARE_ADDENDUM`（组 B）<br>② `ORCHESTRATOR_EXPLICIT_CHECK_ADDENDUM`（组 C）<br>③ `ORCHESTRATOR_RELEASE_WRIST_ADDENDUM`（组 D 方式 A） | 编排模式：输出 `run_skill` / `declare_subgoal_done` / `finish` / `give_up`（组 C 必填 `active_subgoal_status`） |
-| `route_plan` | `PLAN_PROMPT` | 路由拆子目标（标 6 类 `SUBGOAL_TYPES`） |
-| `route_point` | `POINT_PROMPT` | 定位探针点选像素 `(u, v)` |
-| `route_pick` | `PICK_PROMPT` | 路由看总览图+放大拼图按编号选候选物体 |
-| `route_judge` | `JUDGE_PROMPT` | 路由验收子目标（支持附带 `wrist_after_release` 第 3 张图） |
-| `route_select` | `SELECT_PROMPT` | `--router llm` 从允许列表中选执行方式 |
-| `route_agent` | `AGENT_PROMPT` | `--router agent` 同时选执行方式 + 分配本次尝试预算 |
+| `context["mode"]` | 拼接的提示词                                                                                                                                                                                       | 适用模式与输出格式                                                                                           |
+| :---------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------- |
+| 默认（无 `mode`）      | `SYSTEM_PROMPT`（+ `HYBRID_ADDENDUM` 若含候选）                                                                                                                                                    | `direct` / `hybrid`：输出 `move_eef` / `accept_vla` / `give_up`                                        |
+| `orchestrate`     | `ORCHESTRATOR_PROMPT` + 按开关叠加 3 段附加规则：<br>① `ORCHESTRATOR_FORCE_DECLARE_ADDENDUM`（组 B）<br>② `ORCHESTRATOR_EXPLICIT_CHECK_ADDENDUM`（组 C）<br>③ `ORCHESTRATOR_RELEASE_WRIST_ADDENDUM`（组 D 方式 A） | 编排模式：输出 `run_skill` / `declare_subgoal_done` / `finish` / `give_up`（组 C 必填 `active_subgoal_status`） |
+| `route_plan`      | `PLAN_PROMPT`                                                                                                                                                                                | 路由拆子目标（标 6 类 `SUBGOAL_TYPES`）                                                                       |
+| `route_point`     | `POINT_PROMPT`                                                                                                                                                                               | 定位探针点选像素 `(u, v)`                                                                                   |
+| `route_pick`      | `PICK_PROMPT`                                                                                                                                                                                | 路由看总览图+放大拼图按编号选候选物体                                                                                 |
+| `route_judge`     | `JUDGE_PROMPT`                                                                                                                                                                               | 路由验收子目标（支持附带 `wrist_after_release` 第 3 张图）                                                          |
+| `route_select`    | `SELECT_PROMPT`                                                                                                                                                                              | `--router llm` 从允许列表中选执行方式                                                                          |
+| `route_agent`     | `AGENT_PROMPT`                                                                                                                                                                               | `--router agent` 同时选执行方式 + 分配本次尝试预算                                                                 |
 
 ## 精简逻辑骨架
 
