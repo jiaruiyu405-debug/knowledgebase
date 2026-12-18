@@ -58,7 +58,31 @@ flowchart TD
 ### `RouteRuntime`
 
 #### `_plan`
-> 调模型（`mode="route_plan"`）把任务拆成带类型的有序子目标列表（`pick_place / pick_place_dish / articulated / push / arm_motion / unknown`），由 `check_plan()` 做格式校验。
+> 调模型（`mode="route_plan"`，提示词见 [models.md](./models.md) 的 `PLAN_PROMPT`）看**两路正像图（经 [true_view](./perception.md#true_view) 翻正）+ 总任务指令**，由 VLM 自己把任务拆成有序子目标并打上 6 类类型标签之一，**不是写死正则/关键词匹配**。
+
+- **6 类 `SUBGOAL_TYPES` 标注标准（按物理抓法/操作方式划分）**：
+
+| 类型 (`type`) | 提示词定义与举例 | 为什么要单拎出这一类 |
+| :--- | :--- | :--- |
+| **`pick_place`** | 顶部/桶身可直接抓的刚体（`can, box, carton, bottle, jar, sauce, butter, cheese, book`） | 最适合 `code` 从正上方下抓，或 `stage_vla` |
+| **`pick_place_dish`** | 需捏边沿或提手的器皿（`bowl, plate, mug, cup, moka pot, pan`） | 宽碗盘通常塞不进 Panda 张开约 7.6 cm 的两指，默认跳过 `code` |
+| **`articulated`** | 开关/铰接动作（`open/close a drawer, door, microwave; turn a stove/knob`） | 确定性“上抓下放”完全干不了，路由直接禁用 `code`，只给 `vla / gpt` |
+| **`push`** | 沿桌面推动物体 | 禁用 `code`，走 `vla / gpt` |
+| **`arm_motion`** | 只动夹爪或手臂（不搬物体） | 不需要策略，直接走 `code` |
+| **`unknown`** | 以上都不属于 | 兜底，走 `gpt / vla` |
+
+- **输入 → 输出示例**：输入 `"open the top drawer and put the bowl inside"` + 正像两图，模型返回：
+  ```json
+  {
+    "subgoals": [
+      {"id": 1, "type": "articulated", "object": "top drawer", "target": "", "relation": "none", "vla_instruction": "open the top drawer"},
+      {"id": 2, "type": "pick_place_dish", "object": "bowl", "target": "top drawer", "relation": "in", "vla_instruction": "put the bowl in the top drawer"}
+    ]
+  }
+  ```
+- **格式校验与标错兜底**：
+  - `check_plan()` 只校验 `subgoals` 非空、`type` 在 6 个枚举值内（Codex 后端额外用 `ROUTE_SCHEMAS["route_plan"]` 强约束 JSON Schema）、`vla_instruction` 非空；不合法则拒收（`BAD_PLAN` / `BAD_SUBGOAL`）并在同一帧重问。
+  - 代码不靠真值纠正模型的语义分类；万一模型把宽碗错标成 `pick_place` 派给了 `code`，后续 [plan_grasp](./perception.md#plan_grasp) 用深度量到放不进两指时会自动返回 `no_clear_grasp` 不动手，平稳切换下一个执行器。
 
 #### `_choose`
 > 决定本轮派谁上场：规则路由按 `ladder_for()` 依次升级（若上一轮停下时夹爪正夹着物体 `holding=True`，直接破格切给 `code` 去放置）；`llm`/`agent` 路由调大模型并严格拦截非法执行器（`EXECUTOR_NOT_ALLOWED`）和越界预算（`BUDGET_OUT_OF_RANGE`）。
