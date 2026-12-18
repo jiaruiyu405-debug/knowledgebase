@@ -85,7 +85,15 @@ flowchart TD
   - 代码不靠真值纠正模型的语义分类；万一模型把宽碗错标成 `pick_place` 派给了 `code`，后续 [plan_grasp](./perception.md#plan_grasp) 用深度量到放不进两指时会自动返回 `no_clear_grasp` 不动手，平稳切换下一个执行器。
 
 #### `_choose`
-> 决定本轮派谁上场：规则路由按 `ladder_for()` 依次升级（若上一轮停下时夹爪正夹着物体 `holding=True`，直接破格切给 `code` 去放置）；`llm`/`agent` 路由调大模型并严格拦截非法执行器（`EXECUTOR_NOT_ALLOWED`）和越界预算（`BUDGET_OUT_OF_RANGE`）。
+> 决定本轮派谁上场，返回 `(executor, reason, budget)`：`llm`/`agent` 路由调大模型并严格拦截非法执行器（`EXECUTOR_NOT_ALLOWED`）和越界预算（`BUDGET_OUT_OF_RANGE`）；规则路由（`r1 / r2 / r3`）在“选执行器”这一步**零大模型调用、零 Token**（注意：`_plan`、`_localize`、`_judge` 和 `gpt` 仍会调模型）。
+
+- **规则路由 3 步判定优先级**（固定预算 `budget=None`，同一子目标下每种执行器最多试一次）：
+  1. **接力捷径优先**：若上一轮停下时 `last["holding"] == True`（本体夹爪宽度落在 `0.008–0.075 m`）+ `code` 在可用列表 + `code` 未试过 + 当前为 `pick_place` → 直接破格派 `code` 接手放置。
+  2. **按阶梯 `ladder_for()` 顺选首个未试执行器**（并按 `NEEDS` 依赖表随 `--executors` 自动过滤消融项，如拿掉 `code` 时 `stage_vla` 与 `code` 均被自动剔除）：
+     - `pick_place`：`r1` 走 `vla → code → gpt`（赌顺风）；`r2` 走 `code → vla → gpt`（赌 `_swap` 扰动）；`r3` 走 `stage_vla → code → gpt`（赌几何破 OOD + VLA 精抓）。
+     - `pick_place_dish / articulated / push`：全部跳过 `code`，走 `vla → gpt`。
+     - `arm_motion`：只走 `code`；`unknown`：走 `gpt → vla`。
+  3. **阶梯全试完仍未完成** → 返回 `give_up` 结束整局。
 
 #### `_localize`
 > 渲染 960×960 前视 RGB-D → [segment_candidates](./perception.md#segment_candidates) 分割编号 → [candidate_images](./perception.md#candidate_images) 画总览与放大拼图让 VLM 选号 → 位置完全取深度点，并记账 `ledger.localizations` 与离线真值 `record_truth_boxes()`。
@@ -116,3 +124,28 @@ flowchart TD
 
 ### `run_episode`
 > 复用父类 [Runtime.run_episode](./runtime.md#run_episode) 外层循环，结束时把 `route_config` 与 `subgoals` 补写进 `session_meta`。
+
+---
+
+## 补充复盘：规则路由“抓起卡死 → `code` 接力放置”全流程与工程隐患
+
+### 1. 接力全流程（以 `r1` 跑多物体搬运为例）
+1. **第 1 轮 `vla`（无定位）**：`_run_vla` 直接发子指令，抓起罐头但在途中触发 `stalled`（最近 4 块路程 `< 3 cm`）退出；`step()` 测得 `holding=True` 写入 `attempts` 与 `ledger.routes`，`_judge` 判未完成。
+2. **第 2 轮触发接力捷径**：`_choose` 命中 `holding=True` 条件，破格切 `code` 接棒。
+3. **`_run_code` 只定位 `target`、不重抓**：
+   - 二次核实 `held = holding(当前本体) and 上轮 holding`（防中途滑落）；
+   - `queries` 跳过 `object`，**只放 `[("target", sg["target"])]`** → 调 `_localize` 渲染 960×960 RGB-D（扣 `robot_mask`）让 VLM 选目的地编号，取 `box_center` 作为目标中心；
+   - 跳过 `plan_grasp` 碰撞检查与 `skills.pick()`，直接以默认估算值 `carry = 0.05` 调 [CodeSkills.place](./code_skills.md#codeskills)（保持 `"close"`：`rise` 抬高防撞 → `over` → `lower` 到 `ttop + 0.05 + 0.02` → `release` 松爪 → `retreat` 上抬 8 cm）；
+   - 截下俯拍手腕图 `self.place_view`，再调 `skills.home()` 退回起手位让出视野，交 `_judge` 验收推进（若 `release` 时已触发 `native_success` 则直接胜利停机）。
+
+### 2. 两个真实工程隐患与改进方向
+- **隐患 1：硬编码 `carry = 0.05 m` 的放置高度风险**
+  - **为什么不重跑 `pick()`**：就地松手重抓既可能把物体摔歪/滚走变成 `no_clear_grasp`，又白烧 80–120 步预算与一次定位调用，工程上得不偿失。
+  - **实际隐患**：抓**矮扁物体**（真实 `carry ≈ 0.015 m`）松手时底面悬空 `5.5 cm` 落入浅盘易弹飞；抓**高长物体顶部**（真实 `carry ≈ 0.10 m`）最致命——`lower` 还没到目标高度底面就提前顶死台面，触发 `move_to` 判 `stuck` 中断，**走不到 `release` 松手**。
+  - **改进思路**：直接从前视深度图估算夹爪正下方非机器人点云最低点得 `carry ≈ eef_pos[2] - z_min`；或在 `lower` 阶段水平已对准但因触底报 `stuck` 时，顺应改为就地 `release` 松手。
+- **隐患 2：悬停遮挡 `target` 与主动感知（Active Perception）避坑**
+  - **实际隐患**：若 `vla` 卡死时正好把罐头挡在篮子正前方，扣掉 `robot_mask` 后罐头仍可能遮挡篮子，导致 `localize_failed:target` 或中心偏移。
+  - **两个实现避坑**：① **绝不能往低处降（如 `z = 0.05` 在桌面以下，或离桌 5 cm 正好挡视线），也绝不能调张爪的 `skills.home()`（会半路扔掉物体）**，必须**保持 `gripper="close"` 向上抬高到安全高位**（如 `home_pos[2]`）清出前视视野；② **不要靠“判断两物体图像是否交叉”触发**（未定位 `target` 前不知道它在哪，存在鸡生蛋死锁）。
+  - **推荐改法**：
+    1. **事前合并（最优，零额外步数）**：既然 `place()` 第一步本来就要闭爪 `rise`，在 `held == True` 时直接**先闭爪抬高到高位，再调 `_localize(target)`**，一次动作同时完成“让视野”与“安全抬升”；
+    2. **事后兜底**：仅在 `localize_failed:target` 或估出 `target` 与当前 `eef_pos` 水平距离过近（如 `< 10 cm`）时，闭爪抬高重试一次定位。
