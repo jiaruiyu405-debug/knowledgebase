@@ -62,14 +62,14 @@ flowchart TD
 
 - **6 类 `SUBGOAL_TYPES` 标注标准（按物理抓法/操作方式划分）**：
 
-| 类型 (`type`) | 提示词定义与举例 | 为什么要单拎出这一类 |
-| :--- | :--- | :--- |
-| **`pick_place`** | 顶部/桶身可直接抓的刚体（`can, box, carton, bottle, jar, sauce, butter, cheese, book`） | 最适合 `code` 从正上方下抓，或 `stage_vla` |
-| **`pick_place_dish`** | 需捏边沿或提手的器皿（`bowl, plate, mug, cup, moka pot, pan`） | 宽碗盘通常塞不进 Panda 张开约 7.6 cm 的两指，默认跳过 `code` |
-| **`articulated`** | 开关/铰接动作（`open/close a drawer, door, microwave; turn a stove/knob`） | 确定性“上抓下放”完全干不了，路由直接禁用 `code`，只给 `vla / gpt` |
-| **`push`** | 沿桌面推动物体 | 禁用 `code`，走 `vla / gpt` |
-| **`arm_motion`** | 只动夹爪或手臂（不搬物体） | 不需要策略，直接走 `code` |
-| **`unknown`** | 以上都不属于 | 兜底，走 `gpt / vla` |
+| 类型 (`type`)           | 提示词定义与举例                                                                   | 为什么要单拎出这一类                                  |
+| :-------------------- | :------------------------------------------------------------------------- | :------------------------------------------ |
+| **`pick_place`**      | 顶部/桶身可直接抓的刚体（`can, box, carton, bottle, jar, sauce, butter, cheese, book`） | 最适合 `code` 从正上方下抓，或 `stage_vla`             |
+| **`pick_place_dish`** | 需捏边沿或提手的器皿（`bowl, plate, mug, cup, moka pot, pan`）                         | 宽碗盘通常塞不进 Panda 张开约 7.6 cm 的两指，默认跳过 `code`   |
+| **`articulated`**     | 开关/铰接动作（`open/close a drawer, door, microwave; turn a stove/knob`）         | 确定性“上抓下放”完全干不了，路由直接禁用 `code`，只给 `vla / gpt` |
+| **`push`**            | 沿桌面推动物体                                                                    | 禁用 `code`，走 `vla / gpt`                     |
+| **`arm_motion`**      | 只动夹爪或手臂（不搬物体）                                                              | 不需要策略，直接走 `code`                            |
+| **`unknown`**         | 以上都不属于                                                                     | 兜底，走 `gpt / vla`                            |
 
 - **输入 → 输出示例**：输入 `"open the top drawer and put the bowl inside"` + 正像两图，模型返回：
   ```json
