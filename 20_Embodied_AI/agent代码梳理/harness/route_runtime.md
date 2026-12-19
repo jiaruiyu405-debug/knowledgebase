@@ -85,15 +85,37 @@ flowchart TD
   - 代码不靠真值纠正模型的语义分类；万一模型把宽碗错标成 `pick_place` 派给了 `code`，后续 [plan_grasp](./perception.md#plan_grasp) 用深度量到放不进两指时会自动返回 `no_clear_grasp` 不动手，平稳切换下一个执行器。
 
 #### `_choose`
-> 决定本轮派谁上场，返回 `(executor, reason, budget)`：`llm`/`agent` 路由调大模型并严格拦截非法执行器（`EXECUTOR_NOT_ALLOWED`）和越界预算（`BUDGET_OUT_OF_RANGE`）；规则路由（`r1 / r2 / r3`）在“选执行器”这一步**零大模型调用、零 Token**（注意：`_plan`、`_localize`、`_judge` 和 `gpt` 仍会调模型）。
+> 决定本轮派谁上场，返回 `(executor, reason, budget)`。三类路由共享同一套拆解（[#_plan](#_plan)）、执行与卡死止损（[#_execute](#_execute)）、记账验收（[#_judge](#_judge)）链路，**差异全部集中在 `_choose` 这一步**。
 
-- **规则路由 3 步判定优先级**（固定预算 `budget=None`，同一子目标下每种执行器最多试一次）：
-  1. **接力捷径优先**：若上一轮停下时 `last["holding"] == True`（本体夹爪宽度落在 `0.008–0.075 m`）+ `code` 在可用列表 + `code` 未试过 + 当前为 `pick_place` → 直接破格派 `code` 接手放置。
+- **1. 规则路由（`r1 / r2 / r3`）—— 零模型调用、3 步静态查表**（固定 `budget=None`，同一子目标下每种执行器最多试一次）：
+  1. **接力捷径优先**：若上一轮停下时 `last["holding"] == True`（本体夹爪宽度落在 `0.008–0.075 m`）+ `code` 在可用列表 + `code` 未试过 + 当前为 `pick_place` → 直接破格派 `code` 接手放置（完整过程见文末[补充复盘](#补充复盘规则路由抓起卡死-code-接力放置全流程与工程隐患)）。
   2. **按阶梯 `ladder_for()` 顺选首个未试执行器**（并按 `NEEDS` 依赖表随 `--executors` 自动过滤消融项，如拿掉 `code` 时 `stage_vla` 与 `code` 均被自动剔除）：
      - `pick_place`：`r1` 走 `vla → code → gpt`（赌顺风）；`r2` 走 `code → vla → gpt`（赌 `_swap` 扰动）；`r3` 走 `stage_vla → code → gpt`（赌几何破 OOD + VLA 精抓）。
      - `pick_place_dish / articulated / push`：全部跳过 `code`，走 `vla → gpt`。
      - `arm_motion`：只走 `code`；`unknown`：走 `gpt → vla`。
   3. **阶梯全试完仍未完成** → 返回 `give_up` 结束整局。
+
+- **2. 大模型路由（`--router llm`）—— 看现场动态派活**（`mode="route_select"`，提示词见 [models.md](./models.md) 的 `SELECT_PROMPT`，同样 `budget=None`）：
+  - **喂给模型的 6 项现场信息**（规则路由完全不看图也不看预算）：翻正双图（[true_view](./perception.md#true_view)）+ 当前子目标 `sg` + 允许列表 `allowed_for() + ["give_up"]` + 本体与 `gripper_width` + 历次尝试明细 `attempts`（`executor / outcome / steps / holding`）+ 剩余总预算 `remaining`（`control_steps / model_calls`）。
+  - **相比规则路由多出的 3 点灵活性**：
+    1. **首轮看图直选 & 四执行器全开放**：`pick_place` 的 `ALLOWED` 表同时开放 `vla / code / stage_vla / gpt`（规则 `r1/r2` 阶梯里没有 `stage_vla`），开局即可跳过注定卡死的执行器；
+    2. **按死因对症切换 & 提前止损**：能区分 `stalled`、`no_clear_grasp`、`grasp_failed` 选下家；看到剩余步数已救不回时可直接选 `give_up` 止损；
+    3. **不硬禁重选，但硬拦越界**：Prompt 仅建议“无进展换人”，代码不锁死次数；但选了 `allowed` 外的执行器会立刻拒收 **`EXECUTOR_NOT_ALLOWED`** 并在当前帧重问。
+  - **工程权衡**：每选一次多花 1 次 VLM 调用和墙钟；若看图误判，在纯 `_swap` 套件上可能反而跑不过先验写对的 `r2`，需在 [route_report.md](../route_report.md) 用 `--compare llm:r2` 做配对 McNemar 检验核对净收益。
+
+- **3. 自主预算路由（`--router agent`）—— 选人 + 自定预算 + 短步试探**（`mode="route_agent"`，提示词见 [models.md](./models.md) 的 `AGENT_PROMPT`；与 `llm` 路由相同的上下文与校验流程不再赘述，仅多出 **3 处放权与约束**）：
+  1. **放宽 `AGENT_ALLOWED` 白名单**：不再靠经验提前封杀——`pick_place_dish`（碗盘）也允许试 `code / stage_vla`（塞不进两指时交由 [plan_grasp](./perception.md#plan_grasp) 返回 `no_clear_grasp` 自动不动手）；`arm_motion` 也放开 `gpt`。
+  2. **大模型自定本次尝试预算 `budget`**：上下文额外附带 `budget_limits`（`vla / stage_vla` 上限 `--vla-max-chunks`，`gpt` 上限 `--gpt-max-calls`）及历史每次给过的 `budget`；模型必须输出整数 `budget`（`code / give_up` 填 `0`），越界立刻拒收 **`BUDGET_OUT_OF_RANGE`** 原地重问。
+  3. **短预算试探 + 灵活续用**：无需一上来给满 20 块 `vla`，可先派 5–6 块探路，段末回到 `_choose` 看现场决定**续用同一种**还是**立刻切换**（代价是路由调用更密，常需调高 `--max-calls`）。
+
+- **三档路由器核心差异速查**：
+
+| 对比项 | 规则路由（`r1/r2/r3`） | 大模型路由（`llm`） | 自主预算路由（`agent`） |
+| :--- | :--- | :--- | :--- |
+| 选人依据 | `type` + `tried` + `holding`（不看图） | 翻正双图 + 历次 `outcome` + 剩余预算 | 同 `llm` + `budget_limits` |
+| `pick_place` 选项 | 固定阶梯（各最多 1 次） | `vla / code / stage_vla / gpt` 全开 | 同 `llm`，且碗盘放开 `code / stage_vla` |
+| 单次尝试预算 | 写死默认值（`budget=None`） | 写死默认值（`budget=None`） | 模型每次动态分配整数 `budget` |
+| 校验拦截码 | 无（纯本地查表，0 Token） | `EXECUTOR_NOT_ALLOWED` | `EXECUTOR_NOT_ALLOWED` / `BUDGET_OUT_OF_RANGE` |
 
 #### `_localize`
 > 渲染 960×960 前视 RGB-D → [segment_candidates](./perception.md#segment_candidates) 分割编号 → [candidate_images](./perception.md#candidate_images) 画总览与放大拼图让 VLM 选号 → 位置完全取深度点，并记账 `ledger.localizations` 与离线真值 `record_truth_boxes()`。
