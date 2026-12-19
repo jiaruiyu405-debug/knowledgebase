@@ -191,12 +191,12 @@ tags: [embodied-ai, harness, code-walkthrough, route, perception]
 
 #### 附：`plan_grasp`（事前体检）与 `grasp_check`（事后验夹住）4 节点时间线对照
 
-| 顺序 | 所在步骤 / 函数 | 做什么 | 机械臂动了吗？ |
-| :---: | :--- | :--- | :---: |
-| **1. 算出来** | 第 2 步 [perception.py](./harness/perception.md#plan_grasp) `segment_candidates()` | 分割出每个物体时顺手算 `{yaw_deg, clear, ...}` 存入候选字典 | 没动 |
-| **2. 闸门拦截** | 第 4 步 [route_runtime.py](./harness/route_runtime.md#_run_code) `_run_code()` | 查 `locs["object"]["grasp"]["clear"]`，为 `False` 直接退回 `no_clear_grasp` | 没动 |
-| **3. 指导转腕** | 第 5 步开头 [code_skills.py](./harness/code_skills.md#codeskills) `CodeSkills.pick()` | 取出 `yaw_deg` 旋转夹爪朝向再下抓 | 开始动 |
-| **4. 验夹住** | 第 5 步末尾 [code_skills.py](./harness/code_skills.md#codeskills) `CodeSkills.pick()` | 抓完抬起后读两指宽度 `holding()`，判是否真夹住 | 已抬起 |
+|     顺序      | 所在步骤 / 函数                                                                         | 做什么                                                                  | 机械臂动了吗？ |
+| :---------: | :-------------------------------------------------------------------------------- | :------------------------------------------------------------------- | :-----: |
+| **1. 算出来**  | 第 2 步 [perception.py](./harness/perception.md#plan_grasp) `segment_candidates()`  | 分割出每个物体时顺手算 `{yaw_deg, clear, ...}` 存入候选字典                           |   没动    |
+| **2. 闸门拦截** | 第 4 步 [route_runtime.py](./harness/route_runtime.md#_run_code) `_run_code()`      | 查 `locs["object"]["grasp"]["clear"]`，为 `False` 直接退回 `no_clear_grasp` |   没动    |
+| **3. 指导转腕** | 第 5 步开头 [code_skills.py](./harness/code_skills.md#codeskills) `CodeSkills.pick()` | 取出 `yaw_deg` 旋转夹爪朝向再下抓                                               |   开始动   |
+| **4. 验夹住**  | 第 5 步末尾 [code_skills.py](./harness/code_skills.md#codeskills) `CodeSkills.pick()` | 抓完抬起后读两指宽度 `holding()`，判是否真夹住                                        |   已抬起   |
 
 ---
 
