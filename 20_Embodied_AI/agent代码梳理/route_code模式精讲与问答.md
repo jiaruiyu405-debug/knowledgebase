@@ -57,7 +57,7 @@ tags: [embodied-ai, harness, code-walkthrough, route, perception]
 #### 第 1 步：渲染前视 RGB-D + 机器人自身遮罩（`render_view`）
 
 * **调用**：`view = ex.env.render_view("agentview", 960)`（见 [envs.py](./harness/envs.md#liberoenv)）
-* **视角与分辨率说明**：
+* **视角与分辨率说明**： 
   * `agentview` 是桌前固定的**前视外部相机**（不是机械臂头部）。
   * **分辨率完全可以自己设置**：由 `RouteConfig.view_size = 960` 控制，`render_view(camera, size)` 会自动调大 MuJoCo 离屏画布上限（例如手腕二次校准只传 `256`，点选探针传 `480`，编号模式传 `960`）。前视特意选 `960` 是为了让 `closeups` 里的罐头英文标签清晰可辨，且小物体拥有足够密集的深度点。
   * **不影响 $\pi_{0.5}$ 的 `256×256` 图**：它用独立的 `mujoco.Renderer` 只读当前静止物理帧、不步进仿真，渲完立即把 EGL 上下文还给 robosuite。
