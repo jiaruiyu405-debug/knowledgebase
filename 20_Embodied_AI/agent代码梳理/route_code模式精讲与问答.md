@@ -160,7 +160,7 @@ tags: [embodied-ai, harness, code-walkthrough, route, perception]
 ---
 
 #### 第 4 步：回内存查 3D 坐标 + 前置安全拒止闸门（`_localize` → `_run_code`）
-
+2
 代码拿着模型报出的编号 `1` 和 `3`，回第 2 步的 `cands` 字典查表：
 * **`object`（候选 1）**：取出 `top_center` 与 `grasp`，**在这里正式执行 `plan_grasp` 的拒止闸门**（[route_runtime.py](./harness/route_runtime.md#_run_code)）：
   * 若 `locs["object"]["grasp"]["clear"] == False` → **机械臂一毫米都不动**，立刻返回 `{"ok": False, "reason": "no_clear_grasp"}`，交给路由器换 `vla` 或 `gpt`，防止硬怼把桌面撞乱；
