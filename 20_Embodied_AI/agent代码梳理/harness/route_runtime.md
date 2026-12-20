@@ -90,6 +90,21 @@ flowchart TD
     JD -->|not_done| S0
 ```
 
+> **真正运行时的时间线速览（`T0 → T6`）** — 下方方法详情已按此先后顺序排列，不再按 `.py` 定义顺序跳着看：
+> ```text
+> T0 启动 run_episode() ──▶ 每一轮进 step()：
+>  ├─ T1（仅第1轮）_plan()    ：总指令 + 正像图 ──▶ 子目标列表 subgoals
+>  ├─ T2（每轮开头）_choose()  ：subgoal + 历史 + holding ──▶ (执行器, 理由, budget)
+>  ├─ T3 派活 _execute()       ：清空 place_view，分 4 条支线
+>  │    ├─ 支线A _run_vla()    ──▶ 循环 _vla_chunk() + 检 stalled / regrasp_loop
+>  │    ├─ 支线B _run_code()   ──▶ B1 _localize() ──▶ B2 拒止闸门 ──▶ B3 refine_with_wrist + submit_move ──▶ 截 place_view + home()
+>  │    ├─ 支线C stage_vla     ──▶ 先走 B1→B2→stage()，成功原地接 支线A _run_vla()
+>  │    └─ 支线D _run_gpt()    ──▶ 限时限次直发 move_eef
+>  ├─ T4 记账与硬停机（step内）：写 ledger.routes；若 native_success / UNKNOWN / 超预算 ──▶ 跳 T6
+>  └─ T5 _judge() 验收推进     ：看结果 + place_view ──▶ done 则 sg_index+1，回到 T2
+> T6 收尾 run_episode() ──▶ 补写 route_config / subgoals 到账本，交回 runner.py 出报告
+> ```
+
 ## 核心配置与路由器种类
 
 ### `RouteConfig`
@@ -102,11 +117,29 @@ flowchart TD
 >   - `agent`：放开碗盘也可试 `code`（抓不下会自动拒），且每次尝试由大模型**自定预算**（`vla` 块数 / `gpt` 调用数），跑完一段后再决定继续还是切换
 > - **VLA 卡死止损参数**：`min_chunks=4`、`stall_window=4`、`stall_min_path_m=0.03`（最近 4 块累计路程 `< 3 cm` 判 `stalled`）、`regrasp_limit=3`（反复合爪松爪 3 次判 `regrasp_loop`）。
 
-## 核心方法详解
+## 核心方法详解（按运行时间顺序 `T0 → T6` 排列）
 
 ### `RouteRuntime`
 
+### `run_episode`
+> **`[T0 启动 & T6 收尾]`** 复用父类 [Runtime.run_episode](./runtime.md#run_episode) 的外层 `while True` 循环；结束时额外把 `route_config`、`route_config_hash` 与 `subgoals` 补写进 `ledger.session_meta`（确保报告和离线脚本能完整回溯本局路由配置）。
+> - **输入 → 输出**：接收 `executor / model / policy / RouteConfig`（`__init__` 记下 `down_quat` 和 `home_pos`）→ 不断驱动 [#step](#step) → 退出后把 `stop_reason` 交回 [runner.py](./runner.md#run_one) 重算报告。
+
+### `step`
+> **`[T0–T5 单轮调度中枢]`** 驱动整局的单轮状态机，**严格按以下 8 步走一轮**（返回 `stop_reason` 则终止整局，返回 `None` 进入下一轮）：
+
+1. **停机与预算闸门**：检查 `ex.halted` 与 `budget_exhausted()`；
+2. **首次规划（T1）**：若 `self.subgoals is None`，调 [#_plan](#_plan) 返回；若 `sg_index >= len(subgoals)`，返回 `"plan_exhausted"`；
+3. **选执行器（T2）**：调 [#_choose](#_choose)`(sg)` 得 `(executor, reason, budget)`（若 `llm`/`agent` 选错被拒则返回 `None` 原地重问）；
+4. **主动放弃**：若 `executor == "give_up"`，写入 `ledger.routes` 后返回 `"give_up"`；
+5. **派活执行（T3）**：记录起点 `cs0, mc0`，调 [#_execute](#_execute)；若 `outcome.get("infra")` 为真则跳过记账直接返回 `None` 重试；
+6. **记录归因（T4）**：读取结束本体 `holding / gripper_width`，写入内存 `self.attempts[sg["id"]]` 与数据库 **`ledger.routes`**（含子目标、尝试序数、执行器、路由器、理由、结果、起止控制步与起止调用数、可选 `budget` 与 `trace`）；
+7. **硬停机拦截（T4）**：若 `outcome.get("stop")` 非空（`native_success`、预算耗尽或 **`UNKNOWN`**），**立刻返回终止整局，绝不换执行器掩盖**；
+8. **验收推进（T5）**：调 [#_judge](#_judge)；判 `done` 则 `self.sg_index += 1` 进入下一个子目标（**回到 T2**）。
+
 #### `_plan`
+> **`[T1 · 仅第 1 轮]`** 输入：总任务指令 + 翻正双图 → 输出：`self.subgoals` 有序子目标列表 → 流向 **[T2 `_choose`](#_choose)**。
+>
 > 调模型（`mode="route_plan"`，提示词见 [models.md](./models.md) 的 `PLAN_PROMPT`）看**两路正像图（经 [true_view](./perception.md#true_view) 翻正）+ 总任务指令**，由 VLM 自己把任务拆成有序子目标并打上 6 类类型标签之一，**不是写死正则/关键词匹配**。
 
 - **6 类 `SUBGOAL_TYPES` 标注标准（按物理抓法/操作方式划分）**：
@@ -134,6 +167,8 @@ flowchart TD
   - 代码不靠真值纠正模型的语义分类；万一模型把宽碗错标成 `pick_place` 派给了 `code`，后续 [plan_grasp](./perception.md#plan_grasp) 用深度量到放不进两指时会自动返回 `no_clear_grasp` 不动手，平稳切换下一个执行器。
 
 #### `_choose`
+> **`[T2 · 每轮开头]`** 输入：当前 `sg` + `tried/attempts` + `holding`（`llm/agent` 另加正像双图与剩余预算）→ 输出：`(executor, reason, budget)` → 若 `give_up` 跳 **T6**，否则流向 **[T3 `_execute`](#_execute)**。
+>
 > 决定本轮派谁上场，返回 `(executor, reason, budget)`。三类路由共享同一套拆解（[#_plan](#_plan)）、执行与卡死止损（[#_execute](#_execute)）、记账验收（[#_judge](#_judge)）链路，**差异全部集中在 `_choose` 这一步**。
 
 - **1. 规则路由（`r1 / r2 / r3`）—— 零模型调用、3 步静态查表**（固定 `budget=None`，同一子目标下每种执行器最多试一次）：
@@ -166,7 +201,52 @@ flowchart TD
 | 单次尝试预算 | 写死默认值（`budget=None`） | 写死默认值（`budget=None`） | 模型每次动态分配整数 `budget` |
 | 校验拦截码 | 无（纯本地查表，0 Token） | `EXECUTOR_NOT_ALLOWED` | `EXECUTOR_NOT_ALLOWED` / `BUDGET_OUT_OF_RANGE` |
 
+#### `_execute`
+> **`[T3 · 统一派活入口]`** 输入：`(executor, sg, budget)` → 前置动作：强制清空 `self.place_view = None`（防上轮残留俯拍图污染本轮验收）→ 分发到下面 **支线 A / B / C / D** → 输出：`outcome` 交回 **[T4 `step()`](#step)**。
+
+- **4 路分发规则**：
+  - `vla` → **[支线 A `#_run_vla`](#_run_vla)**`(sg["vla_instruction"], budget)`
+  - `code` → **[支线 B `#_run_code`](#_run_code)**`(sg, instruction=总指令)`
+  - `stage_vla`（**支线 C**）→ **串行接力**：先调 `_run_code(sg, stage_only=True)`（走 **B1 → B2 → `stage()`**）；若遇 `infra / stop / not ok`（含 `no_clear_grasp` 或定位失败）立刻早退；否则原地无缝调用 `_run_vla(sg["vla_instruction"], budget)`，并把 `stage` 的 `reason / trace / localizations` 挂进返回字典留档。
+  - `gpt` → **[支线 D `#_run_gpt`](#_run_gpt)**`(sg, budget)`
+
+#### `_run_vla`
+> **`[T3 · 支线 A]`** 输入：`sg["vla_instruction"]` + 块数上限 `budget` → 输出：`outcome`（含 `native_success / stalled / regrasp_loop / chunk_cap / stop`）→ 交回 **[T4 `step()`](#step)**。
+>
+> 逐块运行 $\pi_{0.5}$（底层经 `_vla_chunk` 推理并提交执行），同时挂上两道**纯白名单本体自动止损线**，彻底告别像 `init 4` 那样撞死 350 步。
+
+- **与父类 `_run_chunk` 的差异**：`_vla_chunk()` 除了提交 `accept_vla` 拿到回执，还会把**实际执行的那几行动作数组 `candidate[:steps]`** 一并返回，专门喂给 `releases(rows, last)` 统计夹爪命令由合（`> 0`）变开（`< 0`）的次数。
+- **每块结束后检查 5 种退出条件**（默认上限 `max_chunks = cfg.vla_max_chunks = 20`，`agent` 路由下用传入的 `budget`）：
+
+| 返回 `reason` | 触发条件 | 是否置 `stop`（停整局） |
+| :--- | :--- | :---: |
+| **`native_success`** | `receipt.native_success == True`（`ok=True`） | 是（胜利停机） |
+| **`ex.halt_reason / budget / UNKNOWN`** | 全局预算耗尽或执行器异常 | 是（停整局） |
+| **`stalled`** | 已跑满 `min_chunks=4` 块，且最近 `stall_window=4` 块末端累计路程 `< 0.03 m` | 否（退回换执行器） |
+| **`regrasp_loop`** | 夹爪命令由合变开累计 `>= regrasp_limit=3` 次 | 否（退回换执行器） |
+| **`chunk_cap`** | 用完本次尝试的 `max_chunks` 块仍未完成 | 否（退回换执行器） |
+
+#### `_run_code`
+> **`[T3 · 支线 B]`** 输入：`sg` + 当前是否已持物 `held` → 内部依次串起 **[B1 `_localize`](#_localize) → B2 拒止闸门 → B3 `CodeSkills`（回调 [`refine_with_wrist`](#refine_with_wrist) 与 [`submit_move`](#submit_move)）** → 输出：`outcome` + `trace` + 更新后的 `self.place_view` → 交回 **[T4 `step()`](#step)**。
+>
+> `code` 执行器的完整 6 步流程：**能不抓就不抓、能只放就不重抓、会撞邻居就 0 步放弃**。
+
+1. **双重核验是否已持物**：`held = holding(当前本体) and 上轮 holding`（防止上轮说抓住了但交接时滑落）。
+2. **`arm_motion` 捷径**：若子目标类型是纯动夹爪，跳过定位，直接按文本里的 `"close"/"open"` 调 `skills.set_gripper()` 返回。
+3. **按需组装 `queries` 并定位（B1）**：
+   - 没持物（`not held`）才查 `("object", sg["object"])`；
+   - 非 `stage_only` 且有目的地 `sg["target"]` 才查 `("target", sg["target"])`；
+   - 调 [#_localize](#_localize) → 若返回 `"infra"` 直接透传重试；若任一角色定位缺失，**0 步不动**返回 `localize_failed:<角色>`。
+4. **拒止闸门 `no_clear_grasp`（B2）**：仅在 `not held` 时检查 `locs["object"]["grasp"]["clear"]`；若为 `False`（太宽塞不进两指或任何偏航角都会撞邻居），**机械臂一毫米都不动（0 步）**，直接返回 `{"ok": False, "reason": "no_clear_grasp"}` 交棒给下家。
+5. **`stage_only=True` 早退分支**（给 `stage_vla` 支线 C 用）：只调 `skills.stage(locs["object"])` 把张开夹爪送到顶面上方 6 cm 后直接返回。
+6. **完整抓放 + 留俯拍图 + 让视野（B3）**：
+   - 若 `not held`：调 `skills.pick(locs["object"])` 拿到实测 `carry`（抓取失败则直接返回 `grasp_failed` 或 `stop`）；若 `held` 则跳过 `pick()` 直接沿用默认 `carry = 0.05`；
+   - 若没有 `sg["target"]`（纯抓取任务）：返回 `picked`；
+   - 调 `skills.place(locs["target"], carry)`；成功后**立刻从手腕相机截下 `self.place_view`**（松手后正俯拍篮内，供 [#_judge](#_judge) 看清），再调 `skills.home(self.home_pos)` 退回起手位清出前视视野。
+
 #### `_localize`
+> **`[T3 · B1 · 由 _run_code 调用]`** 输入：`queries` + 960×960 前视 RGB-D → 输出：`locs` 字典（或 `"infra"` / `None`）→ 交回 **[`_run_code` 第 4 步](#_run_code)**。
+>
 > 渲染 `960×960` 前视 RGB-D → 深度分割出编号候选 → VLM 只看图选编号 → 查表取出深度 3D 坐标（**语义认人与几何算坐标彻底解耦**）。
 
 - **完整 4 步流水线**：
@@ -182,12 +262,16 @@ flowchart TD
 - **异常与返回**：接口限流/失败返回 `"infra"`（上层不记尝试直接重来）；某角色没选到合法编号则该项为 `None`（由 [#_run_code](#_run_code) 报 `localize_failed`）。
 
 #### `refine_with_wrist`
+> **`[T3 · B3 · pick() 飞抵上方后回调]`** 输入：旧估计坐标 `estimate` + 256×256 手腕 RGB-D → 输出：细化中心 `ref`（或 `None`）→ 返回给 `CodeSkills.pick()` 做 `3 cm / 2 cm` 过滤。
+>
 > 机械臂飞到物体正上方后，用手腕相机 `256×256` 深度就近再居中一次——**纯本地几何，零大模型调用**。
 
 - **参数与调用**：由 [CodeSkills.pick](./code_skills.md#codeskills) 回调，内部调 [refine_top_center](./perception.md#refine_top_center)（搜索半径 `radius=0.04 m`、桌面参考环 `ring=0.08 m`），自动扣掉手腕画面里的夹爪 `robot_mask`，结果以 `query_id="wrist"` 写入 `ledger.localizations`。
 - **与上层配合**：`refine_with_wrist` 只负责算坐标并返回（点太少返回 `None`）；**`3 cm` 水平 / `2 cm` 高度硬过滤**是在 [CodeSkills.pick](./code_skills.md#codeskills) 里做的（原因与挪动模拟见[上文第 5 节](#5-模拟举例为什么手腕细化卡-3-cm-2-cm以及中途挪动物体时会发生什么)）。
 
 #### `submit_move`
+> **`[T3 · B3 · 每小段移动时回调]`** 输入：`(pos, quat, gripper, horizon, reason)` → 输出：回执状态字典（`COMPLETED / REJECTED / UNKNOWN / STOP`）→ 返回给 `CodeSkills.move_to()` 决定下一段。
+>
 > 给 [CodeSkills](./code_skills.md#codeskills) 提供的唯一发令口：强迫代码技能和大模型平起平坐，把每小段目标包装成 `move_eef` 走同一套 `validator` 与 `Executor`。
 
 - **5 步流转**：① 查 `ex.halted` 与 `budget_exhausted()`（撞线返回 `{"status": "STOP", "stop": ...}`）→ ② 打包标准 `move_eef` JSON（含 `expected_obs_seq`、`robot0_base`、`horizon_steps`）→ ③ `parse_decision()` + [validate](./validator.md#validate) 预检（失败直接记拒绝返回 `REJECTED`，耗 0 步）→ ④ `new_request()` 贴 ID/哈希并 `_submit()` → ⑤ 翻译回执为统一字典：
@@ -202,37 +286,9 @@ flowchart TD
 
 > 逐控制步归一化公式与 5 步数值演示见 [code_skills.md](./code_skills.md#完整链路move_to-submit_move-executor-闭环执行)。
 
-#### `_run_vla`
-> 逐块运行 $\pi_{0.5}$（底层经 `_vla_chunk` 推理并提交执行），同时挂上两道**纯白名单本体自动止损线**，彻底告别像 `init 4` 那样撞死 350 步。
-
-- **与父类 `_run_chunk` 的差异**：`_vla_chunk()` 除了提交 `accept_vla` 拿到回执，还会把**实际执行的那几行动作数组 `candidate[:steps]`** 一并返回，专门喂给 `releases(rows, last)` 统计夹爪命令由合（`> 0`）变开（`< 0`）的次数。
-- **每块结束后检查 5 种退出条件**（默认上限 `max_chunks = cfg.vla_max_chunks = 20`，`agent` 路由下用传入的 `budget`）：
-
-| 返回 `reason` | 触发条件 | 是否置 `stop`（停整局） |
-| :--- | :--- | :---: |
-| **`native_success`** | `receipt.native_success == True`（`ok=True`） | 是（胜利停机） |
-| **`ex.halt_reason / budget / UNKNOWN`** | 全局预算耗尽或执行器异常 | 是（停整局） |
-| **`stalled`** | 已跑满 `min_chunks=4` 块，且最近 `stall_window=4` 块末端累计路程 `< 0.03 m` | 否（退回换执行器） |
-| **`regrasp_loop`** | 夹爪命令由合变开累计 `>= regrasp_limit=3` 次 | 否（退回换执行器） |
-| **`chunk_cap`** | 用完本次尝试的 `max_chunks` 块仍未完成 | 否（退回换执行器） |
-
-#### `_run_code`
-> `code` 执行器的完整 6 步流程：**能不抓就不抓、能只放就不重抓、会撞邻居就 0 步放弃**。
-
-1. **双重核验是否已持物**：`held = holding(当前本体) and 上轮 holding`（防止上轮说抓住了但交接时滑落）。
-2. **`arm_motion` 捷径**：若子目标类型是纯动夹爪，跳过定位，直接按文本里的 `"close"/"open"` 调 `skills.set_gripper()` 返回。
-3. **按需组装 `queries` 并定位**：
-   - 没持物（`not held`）才查 `("object", sg["object"])`；
-   - 非 `stage_only` 且有目的地 `sg["target"]` 才查 `("target", sg["target"])`；
-   - 调 [#_localize](#_localize) → 若返回 `"infra"` 直接透传重试；若任一角色定位缺失，**0 步不动**返回 `localize_failed:<角色>`。
-4. **拒止闸门（`no_clear_grasp`）**：仅在 `not held` 时检查 `locs["object"]["grasp"]["clear"]`；若为 `False`（太宽塞不进两指或任何偏航角都会撞邻居），**机械臂一毫米都不动（0 步）**，直接返回 `{"ok": False, "reason": "no_clear_grasp"}` 交棒给下家。
-5. **`stage_only=True` 早退分支**（给 `stage_vla` 用）：只调 `skills.stage(locs["object"])` 把张开夹爪送到顶面上方 6 cm 后直接返回。
-6. **完整抓放 + 留俯拍图 + 让视野**：
-   - 若 `not held`：调 `skills.pick(locs["object"])` 拿到实测 `carry`（抓取失败则直接返回 `grasp_failed` 或 `stop`）；若 `held` 则跳过 `pick()` 直接沿用默认 `carry = 0.05`；
-   - 若没有 `sg["target"]`（纯抓取任务）：返回 `picked`；
-   - 调 `skills.place(locs["target"], carry)`；成功后**立刻从手腕相机截下 `self.place_view`**（松手后正俯拍篮内，供 [#_judge](#_judge) 看清），再调 `skills.home(self.home_pos)` 退回起手位清出前视视野。
-
 #### `_run_gpt`
+> **`[T3 · 支线 D]`** 输入：`sg["vla_instruction"]` + 翻正双图 + 调用次数上限 `budget` → 输出：`outcome`（`gpt_give_up / UNKNOWN / native_success / gpt_call_cap`）→ 交回 **[T4 `step()`](#step)**。
+>
 > 限时限次版的 `direct` 模式——把全局指令换成当前子目标指令，最多调用 `max_calls`（默认 `cfg.gpt_max_calls = 6`，`agent` 路由下用传入的 `budget`）次大模型做局部兜底纠偏。
 
 - **与普通 `direct` 模式的 4 处差异**：
@@ -242,37 +298,15 @@ flowchart TD
   4. **接口失败不扣次**：`_ask_model()` 退避返回 `None` 时直接 `continue`，不递增 `used`。
 - **4 种退出结果**：`gpt_give_up`（模型主动放弃）、`UNKNOWN`（置 `stop`）、`native_success`（置 `stop`）、`gpt_call_cap`（用完本次调用上限，未置 `stop`，退回路由器）。
 
-#### `_execute`
-> 统一执行分发口——**每次启动前强制清空 `self.place_view = None`**，防止上一轮残留的手腕俯拍图污染本轮验收。
-
-- **4 路分发规则**：
-  - `vla` → [#_run_vla](#_run_vla)`(sg["vla_instruction"], budget)`
-  - `code` → [#_run_code](#_run_code)`(sg, instruction=总指令)`
-  - `stage_vla` → **串行接力**：先调 `_run_code(sg, stage_only=True)`；若遇 `infra / stop / not ok`（含 `no_clear_grasp` 或定位失败）立刻早退；否则原地无缝调用 `_run_vla(sg["vla_instruction"], budget)`，并把 `stage` 的 `reason / trace / localizations` 挂进返回字典留档。
-  - `gpt` → [#_run_gpt](#_run_gpt)`(sg, budget)`
-
 #### `_judge`
+> **`[T5 · 验收与推进]`** 输入：`sg` + 本轮 `outcome` 摘要 + 翻正双图 + 可选第 3 张图 `self.place_view` → 输出：`True`（推进 `sg_index += 1`）或 `False` → **回到 [T2 `_choose`](#_choose)** 开始下一轮。
+>
 > 执行完一次尝试后，决定“当前子目标算不算做完了”（单子目标省钱跳过，多子目标才问 VLM 并做真值记账）。
 
 - **单子目标短路**：若 `len(self.subgoals) == 1`，直接返回 `False`（不调模型）——单目标任务没触发环境原生成功就是没做完。
 - **多子目标验收**（`mode="route_judge"`，提示词见 [models.md](./models.md) 的 `JUDGE_PROMPT`）：
   - **喂给模型的输入**：当前两路图 +（若刚刚跑完 `code.place` 则附加第 3 张图 **`wrist_after_release = self.place_view`**，全部经 `true_view()` 翻正）+ `subgoal` + `proprio` + `gripper_width` + 本次 `attempt` 摘要（`executor / reason / steps`）。
   - **记账与审计**：仅当返回 `status == "done"` 时，调用 `ex.ledger.declare(...)` 记录宣布文字与当刻 `ex.goal_progress()` 真值，返回 `True` 推进子目标（供 [route_report.md](../route_report.md) 事后算出精确四格混淆矩阵）。
-
-### `step`
-> 驱动整局的单轮状态机，**严格按以下 8 步走一轮**（返回 `stop_reason` 则终止整局，返回 `None` 进入下一轮）：
-
-1. **停机与预算闸门**：检查 `ex.halted` 与 `budget_exhausted()`；
-2. **首次规划**：若 `self.subgoals is None`，调 [#_plan](#_plan) 返回；若 `sg_index >= len(subgoals)`，返回 `"plan_exhausted"`；
-3. **选执行器**：调 [#_choose](#_choose)`(sg)` 得 `(executor, reason, budget)`（若 `llm`/`agent` 选错被拒则返回 `None` 原地重问）；
-4. **主动放弃**：若 `executor == "give_up"`，写入 `ledger.routes` 后返回 `"give_up"`；
-5. **派活执行**：记录起点 `cs0, mc0`，调 [#_execute](#_execute)；若 `outcome.get("infra")` 为真则跳过记账直接返回 `None` 重试；
-6. **记录归因**：读取结束本体 `holding / gripper_width`，写入内存 `self.attempts[sg["id"]]` 与数据库 **`ledger.routes`**（含子目标、尝试序数、执行器、路由器、理由、结果、起止控制步与起止调用数、可选 `budget` 与 `trace`）；
-7. **硬停机拦截**：若 `outcome.get("stop")` 非空（`native_success`、预算耗尽或 **`UNKNOWN`**），**立刻返回终止整局，绝不换执行器掩盖**；
-8. **验收推进**：调 [#_judge](#_judge)；判 `done` 则 `self.sg_index += 1` 进入下一个子目标。
-
-### `run_episode`
-> 复用父类 [Runtime.run_episode](./runtime.md#run_episode) 的外层 `while True` 循环；结束时额外把 `route_config`、`route_config_hash` 与 `subgoals` 补写进 `ledger.session_meta`（确保报告和离线脚本能完整回溯本局路由配置）。
 
 ---
 
