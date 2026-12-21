@@ -1,0 +1,3 @@
+question
+1:goal_swap的task0在r2下，直接code被禁用了，转而vla起手，ds收尾？
+这种带扰动的若是训练过得先让code消除扰动后+vla吧，也就是教程中的stage_vla？
